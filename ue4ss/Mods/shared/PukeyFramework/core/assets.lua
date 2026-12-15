@@ -1,14 +1,94 @@
-local Conn = require("PukeyFramework.core.conn")
-local Log = require("PukeyFramework.core.log")
+local Conn  = require("PukeyFramework.core.conn")
+local Hooks = require("PukeyFramework.core.hooks")
+local Log   = require("PukeyFramework.core.log")
+local Pak   = require("PukeyFramework.core.pak")
 
 local Assets = {}
 local texture_cache = {}
+local pin_state = {
+    worldAddr = 0,
+    widget = nil,
+    tree = nil,
+    canvas = nil,
+    pins = {},
+    pinnedKeys = {},
+}
+
+local function reset_asset_cache()
+    texture_cache = {}
+    pin_state.worldAddr = 0
+    pin_state.widget = nil
+    pin_state.tree = nil
+    pin_state.canvas = nil
+    pin_state.pins = {}
+    pin_state.pinnedKeys = {}
+end
+
+Hooks.OnMapLoaded(function()
+    -- 切图时仅清空 Lua 缓存引用（旧 World 控件已由引擎自动销毁），防止跨图或 60s GC 悬空贴图崩溃
+    reset_asset_cache()
+end)
+
+local function pin_cached_texture(tex, key)
+    if not Conn.IsValid(tex) then return end
+    local world = Conn.GetWorld()
+    local pc = Conn.GetPlayerController()
+    if not Conn.IsValid(world) or not Conn.IsValid(pc) then return end
+    local okA, addr = pcall(function() return world:GetAddress() end)
+    if not okA or addr == 0 then return end
+    if pin_state.worldAddr ~= addr then
+        pin_state.worldAddr = addr
+        pin_state.widget = nil
+        pin_state.tree = nil
+        pin_state.canvas = nil
+        pin_state.pins = {}
+        pin_state.pinnedKeys = {}
+    end
+    if key and pin_state.pinnedKeys[key] then return end
+
+    if not Conn.IsValid(pin_state.widget) or not Conn.IsValid(pin_state.canvas) then
+        local wbl = Conn.StaticFind("/Script/UMG.Default__WidgetBlueprintLibrary")
+        local uwCls = Conn.StaticFind("/Script/UMG.UserWidget")
+        local treeCls = Conn.StaticFind("/Script/UMG.WidgetTree")
+        local canvasCls = Conn.StaticFind("/Script/UMG.CanvasPanel")
+        if not Conn.IsValid(wbl) or not Conn.IsValid(uwCls) or not Conn.IsValid(canvasCls) then return end
+        pcall(function()
+            local uid = tostring(math.floor(os.clock() * 1000)) .. "_" .. tostring(math.random(1000, 9999))
+            local w = wbl:Create(world, uwCls, pc)
+            if not Conn.IsValid(w.WidgetTree) and Conn.IsValid(treeCls) then
+                w.WidgetTree = StaticConstructObject(treeCls, w, FName("PF_AssetPinTree_" .. uid))
+            end
+            local canvas = StaticConstructObject(canvasCls, w.WidgetTree, FName("PF_AssetPinCanvas_" .. uid))
+            canvas:SetVisibility(1) -- Collapsed
+            w.WidgetTree.RootWidget = canvas
+            w:AddToViewport(0)
+            w:SetVisibility(1) -- Collapsed
+            pin_state.widget = w
+            pin_state.tree = w.WidgetTree
+            pin_state.canvas = canvas
+        end)
+    end
+
+    if Conn.IsValid(pin_state.tree) and Conn.IsValid(pin_state.canvas) then
+        local imgCls = Conn.StaticFind("/Script/UMG.Image")
+        if Conn.IsValid(imgCls) then
+            pcall(function()
+                local img = StaticConstructObject(imgCls, pin_state.tree, FName("PF_TexPin_" .. tostring(#pin_state.pins + 1)))
+                img:SetBrushFromTexture(tex, false)
+                img:SetVisibility(1)
+                pin_state.canvas:AddChildToCanvas(img)
+                table.insert(pin_state.pins, img)
+                if key then pin_state.pinnedKeys[key] = true end
+            end)
+        end
+    end
+end
 
 local function get_kismet_rendering()
     return Conn.StaticFind("/Script/Engine.Default__KismetRenderingLibrary")
 end
 
---- 从本地磁盘路径动态加载 .png/.jpg/.bmp 为 UTexture2D（无需 UE 烘焙）
+--- 从本地磁盘路径或 pak:// 加密容器动态加载 .png/.jpg/.bmp 为 UTexture2D（无需 UE 烘焙）
 function Assets.LoadTextureFromFile(filePath, useCache)
     if useCache == nil then useCache = true end
     if useCache and texture_cache[filePath] and Conn.IsValid(texture_cache[filePath]) then
@@ -22,18 +102,37 @@ function Assets.LoadTextureFromFile(filePath, useCache)
         return CreateInvalidObject()
     end
 
-    local ok, tex = pcall(function()
-        return krl:ImportFileAsTexture2D(world, filePath)
-    end)
-    if ok and Conn.IsValid(tex) then
+    local function import_disk(diskPath)
+        local ok, tex = pcall(function()
+            return krl:ImportFileAsTexture2D(world, diskPath)
+        end)
+        if ok and Conn.IsValid(tex) then
+            return tex
+        end
+        return nil, tex
+    end
+
+    local tex, errMsg
+    if Pak.IsPakPath(filePath) then
+        tex = Pak.WithTempFile(filePath, function(tmpPath)
+            local t, e = import_disk(tmpPath)
+            if not t then errMsg = e end
+            return t
+        end)
+    else
+        tex, errMsg = import_disk(filePath)
+    end
+
+    if tex and Conn.IsValid(tex) then
         if useCache then
             texture_cache[filePath] = tex
+            pin_cached_texture(tex, filePath)
         end
         Log.Info("Assets", "Loaded texture: " .. filePath)
         return tex
     end
 
-    Log.Error("Assets", "Failed to load texture: " .. tostring(filePath) .. " -> " .. tostring(tex))
+    Log.Error("Assets", "Failed to load texture: " .. tostring(filePath) .. " -> " .. tostring(errMsg))
     return CreateInvalidObject()
 end
 

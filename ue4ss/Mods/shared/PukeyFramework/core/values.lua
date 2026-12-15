@@ -12,7 +12,7 @@ function Values.EnsureScheduler()
     if scheduler_started then return end
     scheduler_started = true
 
-    LoopAsync(100, function()
+    LoopAsync(33, function()
         local needWork = Values.HasLocks() or next(tick_callbacks) ~= nil
         if needWork and not scheduler_busy then
             scheduler_busy = true

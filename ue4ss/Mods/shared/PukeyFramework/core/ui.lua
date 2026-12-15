@@ -110,8 +110,9 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
         name = name or "PukeyInGameMenu",
         title = panelTitle,
         headerButton = cfg.headerButton, -- 可选右上角按钮: { label = "设置", onClick = fn }
-        posX = cfg.x or 42,
-        posY = cfg.y or 36,
+        posX = cfg.x ~= nil and cfg.x or (cfg.center and 0 or 42),
+        posY = cfg.y ~= nil and cfg.y or (cfg.center and 0 or 36),
+        center = cfg.center == true,
         width = cfg.width or 430,
         height = cfg.height or 590,
         angle = cfg.angle ~= nil and cfg.angle or -2.2,
@@ -130,6 +131,15 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
         loopStarted = false,
         tickCount = 0,
         clickCooldownUntil = 0,
+        inputCaptured = false,
+        prevShowMouseCursor = nil,
+        prevCursorShape = nil,
+        prevCaptureMode = nil,
+        prevAutoHideMouse = nil,
+        cursorWidget = nil,
+        cursorSlot = nil,
+        rawLmbPending = false,
+        rawLmbBound = false,
     }
 
     local function reset_refs()
@@ -137,17 +147,20 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
         panel.worldAddr = 0
         panel.widget = nil
         panel.tree = nil
+        panel.frame, panel.rects = nil, nil
         panel.contentBox = nil
         panel.titleText = nil
         panel.headerBtnText = nil
+        panel.cursorWidget = nil
+        panel.cursorSlot = nil
         panel.buttons = {}
         panel.fontObj = nil
         panel.textures = {}
         Assets.ClearCache()
     end
 
-    Hooks.OnMapLoaded(function() reset_refs() end)
-    Hooks.OnGameStateReady(function() reset_refs() end)
+    Hooks.OnMapLoaded(function() panel:SetVisible(false) end)
+    Hooks.OnGameStateReady(function() panel:SetVisible(false) end)
 
     local function current_world_addr()
         local w = Conn.GetWorld()
@@ -259,6 +272,8 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
             bg:SetPadding({ Left = 14, Top = 8, Right = 14, Bottom = 8 })
             bg:SetHorizontalAlignment(2) -- HAlign_Center
             bg:SetVerticalAlignment(2)   -- VAlign_Center
+            bg:SetVisibility(3) -- HitTestInvisible: 让外层 UButton 直接接收悬停与点击
+            tb:SetVisibility(3) -- HitTestInvisible
             apply_border_tex(bg, self.textures.btnNormal, UI.Colors.CardBg)
             bg:AddChild(tb)
             btn:AddChild(bg)
@@ -317,10 +332,13 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
                 local displayText = item.hotkey and string.format("%s %s", item.label, item.hotkey) or item.label
                 apply_text_style(tb, displayText, 10, UI.Colors.RoseText, self.fontObj)
                 pcall(function()
+                    btn.IsFocusable = false
                     btn:SetBackgroundColor(UI.Colors.Transparent)
                     bg:SetPadding({ Left = 8, Top = 7, Right = 8, Bottom = 7 })
                     bg:SetHorizontalAlignment(2)
                     bg:SetVerticalAlignment(2)
+                    bg:SetVisibility(3) -- HitTestInvisible
+                    tb:SetVisibility(3) -- HitTestInvisible
                     apply_border_tex(bg, self.textures.btnNormal, UI.Colors.CardBg)
                     bg:AddChild(tb)
                     btn:AddChild(bg)
@@ -436,6 +454,7 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
             self.textures = load_theme_textures()
 
             local canvas = new_widget("/Script/UMG.CanvasPanel", self.name .. "_Canvas")
+            pcall(function() canvas:SetVisibility(4) end) -- SelfHitTestInvisible
             self.tree.RootWidget = canvas
 
             -- 关键防 GC 崩溃保护：将运行时动态加载的 UTexture2D 绑定到隐藏 UImage 挂在 Canvas 下，
@@ -455,12 +474,20 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
 
             -- 起始页面同款暗银雕花哥特画框 + 优雅倾斜角
             local frameBorder = new_widget("/Script/UMG.Border", self.name .. "_GothicFrame")
+            pcall(function() frameBorder:SetVisibility(4) end) -- SelfHitTestInvisible
             apply_border_tex(frameBorder, self.textures.frame, UI.Colors.VelvetBg)
             frameBorder:SetPadding({ Left = 34, Top = 36, Right = 34, Bottom = 34 })
+            self.frame = frameBorder
             frameBorder:SetRenderTransformAngle(self.angle)
 
             local cSlot = canvas:AddChildToCanvas(frameBorder)
             if Conn.IsValid(cSlot) then
+                if self.center then
+                    pcall(function()
+                        cSlot:SetAnchors({ Minimum = { X = 0.5, Y = 0.5 }, Maximum = { X = 0.5, Y = 0.5 } })
+                        cSlot:SetAlignment({ X = 0.5, Y = 0.5 })
+                    end)
+                end
                 cSlot:SetPosition({ X = self.posX, Y = self.posY })
                 cSlot:SetSize({ X = self.width, Y = self.height })
                 cSlot:SetAutoSize(true)
@@ -502,6 +529,8 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
                             hBg:SetPadding({ Left = 10, Top = 4, Right = 10, Bottom = 4 })
                             hBg:SetHorizontalAlignment(2)
                             hBg:SetVerticalAlignment(2)
+                            hBg:SetVisibility(3) -- HitTestInvisible
+                            hTb:SetVisibility(3) -- HitTestInvisible
                             apply_border_tex(hBg, self.textures.btnOutline, UI.Colors.CardBg)
                             hBg:AddChild(hTb)
                             hBtn:AddChild(hBg)
@@ -533,6 +562,29 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
 
             if self.buildCallback then
                 self.buildCallback(self)
+            end
+
+            -- 3D 场景专用游戏内虚拟光标（置顶 + HitTestInvisible 不挡点击）
+            local curOuter = new_widget("/Script/UMG.Border", self.name .. "_VirtCursorOuter")
+            local curInner = new_widget("/Script/UMG.Border", self.name .. "_VirtCursorInner")
+            if curOuter and curInner then
+                pcall(function()
+                    curOuter:SetBrushColor(UI.Colors.NeonRose)
+                    curOuter:SetPadding({ Left = 3, Top = 3, Right = 3, Bottom = 3 })
+                    curOuter:SetRenderTransformAngle(45.0)
+                    curOuter:SetVisibility(1) -- 默认隐藏，仅 3D 无硬件光标模式下自动显形
+                    curInner:SetBrushColor(UI.Colors.White)
+                    curInner:SetVisibility(3) -- 子控件也强制 HitTestInvisible，绝不拦截鼠标点击
+                    curOuter:AddChild(curInner)
+                    local curSlot = canvas:AddChildToCanvas(curOuter)
+                    if Conn.IsValid(curSlot) then
+                        curSlot:SetSize({ X = 12, Y = 12 })
+                        curSlot:SetPosition({ X = 240, Y = 260 })
+                        curSlot:SetZOrder(100)
+                        self.cursorSlot = curSlot
+                    end
+                    self.cursorWidget = curOuter
+                end)
             end
 
             w:AddToViewport(9999)
@@ -574,37 +626,214 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
         end
     end
 
+    -- Reconstruct this menu's auto-sized boxes without marshaling FGeometry.
+    local function layoutHit(self, x, y)
+        local size = self.frame:GetDesiredSize()
+        local w,h = size.X,size.Y
+        if w <= 68 or h <= 70 then return nil end
+        local r = self.rects
+        if not r or r.w ~= w or r.h ~= h or os.clock() > r.expiry then
+            r = {w=w,h=h,expiry=os.clock()+0.5}
+            local map,parents = {},{}
+            for _,e in ipairs(self.buttons) do
+                map[e.btn:GetAddress()] = e
+                parents[e.btn:GetParent():GetAddress()] = true
+            end
+            local function add(child,left,top,width,height)
+                local e = map[child:GetAddress()]
+                if e then r[#r+1]={e,left,top,width,height} end
+            end
+            local top = 36
+            for i=0,self.contentBox:GetChildrenCount()-1 do
+                local row = self.contentBox:GetChildAt(i)
+                local pad = row.Slot.Padding
+                local rh = row:GetDesiredSize().Y
+                top = top + pad.Top
+                local left = 34 + pad.Left
+                local width = w - 68 - pad.Left - pad.Right
+                if map[row:GetAddress()] then
+                    add(row,left,top,width,rh)
+                elseif parents[row:GetAddress()] then
+                    local n = row:GetChildrenCount()
+                    for j=0,n-1 do
+                        local child = row:GetChildAt(j)
+                        local cw = child:GetDesiredSize().X
+                        if i == 0 then
+                            add(child,left+width-cw,top,cw,rh)
+                        else
+                            local cp = child.Slot.Padding
+                            local span = child.Slot.Size.SizeRule == 1 and width/n or cw+cp.Left+cp.Right
+                            add(child,left+cp.Left,top,span-cp.Left-cp.Right,rh)
+                            left = left + span
+                        end
+                    end
+                end
+                top = top + rh + pad.Bottom
+            end
+            self.rects = r
+        end
+        local a = math.rad(-self.angle)
+        local dx,dy = x-self.posX-w/2,y-self.posY-h/2
+        local lx = w/2+dx*math.cos(a)-dy*math.sin(a)
+        local ly = h/2+dx*math.sin(a)+dy*math.cos(a)
+        for _,b in ipairs(r) do
+            if lx>=b[2] and ly>=b[3] and lx<b[2]+b[4] and ly<b[3]+b[5] then return b[1] end
+        end
+    end
+
     function panel:_startSingleLoop()
         if self.loopStarted then return end
         self.loopStarted = true
+
+        -- Only queue input here; dispatch on the game thread after hit testing.
+        if RegisterKeyBind and Key and Key.LEFT_MOUSE_BUTTON then
+            local ok, err = pcall(function()
+                RegisterKeyBind(Key.LEFT_MOUSE_BUTTON, function()
+                    if self.visible then self.rawLmbPending = true end
+                end)
+            end)
+            self.rawLmbBound = ok
+            if not ok then Log.Warn("UI", "LMB bind: " .. tostring(err)) end
+        else
+            Log.Warn("UI", "LMB binding unavailable")
+        end
+
         Values.RegisterTick("UI:" .. self.name, function()
             if not self.visible or not self:IsAlive() then return end
+
+            local is3DVirtual = (self.inputCaptured and self.prevShowMouseCursor == false)
+            local vx,vy,target
+            local absPos = nil
+            local world = Conn.GetWorld()
+            local sbl = is3DVirtual and Conn.StaticFind("/Script/UMG.Default__SlateBlueprintLibrary") or nil
+
+            -- 3D 场景无硬件光标时：每帧 (~30fps) 实时同步游戏内虚拟光标，并获取绝对平台坐标供 IsUnderLocation 精确命中
+            if is3DVirtual then
+                local wll = Conn.StaticFind("/Script/UMG.Default__WidgetLayoutLibrary")
+                if Conn.IsValid(world) and Conn.IsValid(wll) then
+                    local okAbs, ap = pcall(function() return wll:GetMousePositionOnPlatform() end)
+                    if okAbs and ap then absPos = ap end
+
+                    local okPos, pos = pcall(function() return wll:GetMousePositionOnViewport(world) end)
+                    if okPos and pos and pos.X and pos.Y then
+                        vx,vy = pos.X,pos.Y
+                        if Conn.IsValid(self.cursorWidget) and Conn.IsValid(self.cursorSlot) then
+                            pcall(function()
+                                self.cursorWidget:SetVisibility(3) -- HitTestInvisible
+                                self.cursorSlot:SetPosition({ X = pos.X - 6, Y = pos.Y - 6 })
+                            end)
+                        end
+                    end
+                end
+            elseif Conn.IsValid(self.cursorWidget) then
+                pcall(function() self.cursorWidget:SetVisibility(1) end)
+            end
+
             local now = os.clock()
             local canClick = now >= (self.clickCooldownUntil or 0)
+            local rawClick = self.rawLmbPending
+            self.rawLmbPending = false
+
+            local lmbDown = rawClick
+            if not lmbDown then
+                local pcForClick = Conn.GetPlayerController()
+                if Conn.IsValid(pcForClick) then
+                    local okLmb, down = pcall(function()
+                        return pcForClick:IsInputKeyDown({ KeyName = FName("LeftMouseButton") })
+                    end)
+                    lmbDown = okLmb and (down == true) or false
+                end
+            end
+
+            local edge = rawClick or (lmbDown and not self.lastLmb)
+            self.lastLmb = lmbDown
+            local hit, geoError = false, nil
+            -- Use the rendered cursor and button from the same Slate layout pass.
+            local tip, sample
+            if is3DVirtual and Conn.IsValid(sbl) and Conn.IsValid(self.cursorWidget) then
+                local ok, point = pcall(function()
+                    local g = self.cursorWidget:GetCachedGeometry()
+                    local size = sbl:GetLocalSize(g)
+                    if size.X <= 0 or size.Y <= 0 then return nil end
+                    local v = sbl:LocalToAbsolute(g, { X = size.X / 2, Y = size.Y / 2 })
+                    return { X = v.X, Y = v.Y }
+                end)
+                if ok then tip = point else geoError = tostring(point) end
+            end
+            if vx and is3DVirtual and self.name == "PukeyCheatMenuUMG" and not self.center then
+                local ok, result = pcall(layoutHit,self,vx,vy)
+                if ok then target=result else geoError=tostring(result) end
+                if edge then Log.Info("UI", "F1v3 viewport="..vx..","..vy.." rects="..tostring(self.rects and #self.rects).." err="..tostring(geoError)) end
+            end
+            if edge then
+                local function xy(v)
+                    if not v then return "nil" end
+                    return tostring(v.X) .. "," .. tostring(v.Y)
+                end
+                Log.Info("UI", "F1v2 tip=" .. xy(tip) .. " platform=" .. xy(absPos)
+                    .. " buttons=" .. tostring(#self.buttons) .. " slate=" .. tostring(Conn.IsValid(sbl)))
+            end
             for _, entry in ipairs(self.buttons) do
                 if Conn.IsValid(entry.btn) then
                     local okH, hovered = pcall(function() return entry.btn:IsHovered() end)
                     local okP, pressed = pcall(function() return entry.btn:IsPressed() end)
-                    if okH and hovered ~= entry.wasHovered then
-                        entry.wasHovered = hovered
-                        update_button_visual(entry, hovered)
-                    end
-                    if okP then
-                        if pressed and not entry.wasPressed then
-                            entry.wasPressed = true
-                            if canClick and entry.onClick then
-                                self.clickCooldownUntil = now + 0.25
-                                pcall(entry.onClick)
-                                return -- 若回调触发 Rebuild，立即中止本帧剩余按钮遍历
+                    local isHovered = (okH and hovered == true) or false
+
+                    if target then
+                        isHovered = entry == target
+                    elseif tip then
+                        local ok, inside = pcall(function()
+                            local g = entry.btn:GetCachedGeometry()
+                            local sz = sbl:GetLocalSize(g)
+                            local pt = sbl:AbsoluteToLocal(g, tip)
+                            if edge and not sample then
+                                sample = string.format("local=%.1f,%.1f size=%.1fx%.1f", pt.X, pt.Y, sz.X, sz.Y)
                             end
-                        elseif not pressed then
-                            entry.wasPressed = false
+                            if sz.X <= 0 or sz.Y <= 0 then return nil end
+                            return pt.X >= 0 and pt.Y >= 0 and pt.X < sz.X and pt.Y < sz.Y
+                        end)
+                        if ok and inside ~= nil then
+                            isHovered = inside
+                        elseif not ok then
+                            geoError = tostring(inside)
                         end
+                    elseif not isHovered and absPos and Conn.IsValid(sbl) then
+                        local ok, inside = pcall(function()
+                            return sbl:IsUnderLocation(entry.btn:GetCachedGeometry(), absPos)
+                        end)
+                        if ok then isHovered = inside == true else geoError = tostring(inside) end
+                    end
+
+                    if isHovered ~= entry.wasHovered then
+                        entry.wasHovered = isHovered
+                        update_button_visual(entry, isHovered)
+                    end
+
+                    hit = hit or isHovered
+                    local isActivelyPressed = (not target and okP and pressed == true) or (isHovered and lmbDown)
+                    if isActivelyPressed and not entry.wasPressed then
+                        entry.wasPressed = true
+                        if canClick and entry.onClick then
+                            self.clickCooldownUntil = now + 0.25
+                            Log.Info("UI", "Dispatch raw=" .. tostring(rawClick) .. " hover=" .. tostring(isHovered))
+                            local success, err = pcall(entry.onClick)
+                            if not success then Log.Warn("UI", "Click: " .. tostring(err)) end
+                            return -- 若回调触发 Rebuild，立即中止本帧剩余按钮遍历
+                        end
+                    elseif not isActivelyPressed then
+                        entry.wasPressed = false
                     end
                 end
             end
+            if edge or self.probeInput then
+                self.probeInput = false
+                if sample then Log.Info("UI", "F1v2 first " .. sample) end
+                Log.Info("UI", string.format("Input bind=%s raw=%s down=%s hit=%s abs=%s geoError=%s",
+                    tostring(self.rawLmbBound), tostring(rawClick), tostring(lmbDown),
+                    tostring(hit), tostring(absPos ~= nil), tostring(geoError)))
+            end
             self.tickCount = self.tickCount + 1
-            if self.onTick and (self.tickCount % 4 == 0) then
+            if self.onTick and (self.tickCount % 12 == 0) then
                 pcall(self.onTick)
             end
         end)
@@ -614,15 +843,149 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
         self.onTick = fn
     end
 
+    local function enter_ui_input_mode()
+        local world = Conn.GetWorld()
+        local pc = Conn.GetPlayerController()
+        local wbl = Conn.StaticFind("/Script/UMG.Default__WidgetBlueprintLibrary")
+        local gps = Conn.StaticFind("/Script/Engine.Default__GameplayStatics")
+        local uinav = Conn.FindFirst("UINavPCComponent")
+        if not Conn.IsValid(pc) then return end
+
+        if not panel.inputCaptured then
+            local okPrev, prevCursor = pcall(function() return pc.bShowMouseCursor end)
+            local okShape, prevShape = pcall(function() return pc.CurrentMouseCursor end)
+            local okCap, prevCap = false, nil
+            if Conn.IsValid(gps) and Conn.IsValid(world) then
+                okCap, prevCap = pcall(function() return gps:GetViewportMouseCaptureMode(world) end)
+            end
+            if Conn.IsValid(uinav) then
+                local okAh, ah = pcall(function() return uinav.AutoHideMouse end)
+                if okAh then panel.prevAutoHideMouse = ah end
+            end
+            panel.prevShowMouseCursor = okPrev and (prevCursor == true or prevCursor == 1) or false
+            panel.prevCursorShape = okShape and prevShape or 1
+            panel.prevCaptureMode = okCap and prevCap or 1
+            panel.inputCaptured = true
+            Log.Info("UI", string.format("Enter UI mode (prevCursor=%s, prevShape=%s, prevCapture=%s, uinav=%s, autoHide=%s)",
+                tostring(panel.prevShowMouseCursor), tostring(panel.prevCursorShape), tostring(panel.prevCaptureMode),
+                tostring(Conn.IsValid(uinav)), tostring(panel.prevAutoHideMouse)))
+        end
+
+        pcall(function()
+            if Conn.IsValid(panel.widget) then
+                panel.widget.bIsFocusable = true
+                panel.widget:SetCursor(1) -- EMouseCursor::Default
+            end
+        end)
+
+        -- 1. 解除 UINavigation 自动隐藏鼠标，并显式开启光标
+        if Conn.IsValid(uinav) then
+            pcall(function() uinav.AutoHideMouse = 0 end) -- EAutoHideMouse::Never
+            pcall(function() uinav:SetShowMouseCursor(true) end)
+        end
+
+        -- 2. 解除 3D 视口永久鼠标捕获
+        if Conn.IsValid(gps) and Conn.IsValid(world) then
+            pcall(function() gps:SetViewportMouseCaptureMode(world, 0) end) -- NoCapture
+        end
+
+        -- 3. 先置 bShowMouseCursor = true 再调用带 bFlushInput = true 的 SetInputMode + SetKeyboardFocus 触发 Slate 释放 ClipCursor
+        pcall(function()
+            pc.bShowMouseCursor = true
+            pc.bEnableClickEvents = true
+            pc.bEnableMouseOverEvents = true
+            pc.CurrentMouseCursor = 1 -- EMouseCursor::Default
+            pc.DefaultMouseCursor = 1
+        end)
+
+        if not panel.prevShowMouseCursor then
+            pcall(function() pc:SetIgnoreLookInput(true) end)
+            pcall(function() pc:SetIgnoreMoveInput(true) end)
+            -- 延迟 1 帧 (50ms) 等 AddToViewport 完成 Slate 构造后再抢占焦点，强制打断 3D 视口的 CapturePermanently(2) 与 ClipCursor
+            ExecuteWithDelay(50, function()
+                ExecuteInGameThread(function()
+                    if not panel.visible or not panel:IsAlive() then return end
+                    local pc2  = Conn.GetPlayerController()
+                    local wbl2 = Conn.StaticFind("/Script/UMG.Default__WidgetBlueprintLibrary")
+                    local uin2 = Conn.FindFirst("UINavPCComponent")
+                    if Conn.IsValid(pc2) then
+                        pcall(function()
+                            pc2.bShowMouseCursor = true
+                            pc2.bEnableClickEvents = true
+                            pc2.bEnableMouseOverEvents = true
+                            pc2.CurrentMouseCursor = 1
+                            pc2.DefaultMouseCursor = 1
+                        end)
+                        if Conn.IsValid(uin2) then
+                            pcall(function() uin2:SetShowMouseCursor(true) end)
+                        end
+                        if Conn.IsValid(wbl2) then
+                            local switched, reason = pcall(function()
+                                wbl2:SetInputMode_GameAndUIEx(pc2, panel.widget, 0, false, true)
+                            end)
+                            Log.Info("UI", "GameAndUI call=" .. tostring(switched) .. " " .. tostring(reason))
+                        else
+                            Log.Warn("UI", "WidgetBlueprintLibrary unavailable")
+                        end
+                        pcall(function() panel.widget:SetKeyboardFocus() end)
+                        pcall(function() pc2:SetMouseLocation(240, 260) end)
+                    end
+                end)
+            end)
+        elseif Conn.IsValid(wbl) then
+            pcall(function()
+                wbl:SetInputMode_GameAndUIEx(pc, panel.widget, 0, false, false)
+            end)
+        end
+    end
+
+    local function restore_game_input_mode()
+        if not panel.inputCaptured then return end
+        local was3DMode = (panel.prevShowMouseCursor == false)
+        local prevShape = panel.prevCursorShape
+        local prevCap   = panel.prevCaptureMode
+        local prevAh    = panel.prevAutoHideMouse
+        panel.inputCaptured = false
+        panel.prevShowMouseCursor = nil
+        panel.prevCursorShape = nil
+        panel.prevCaptureMode = nil
+        panel.prevAutoHideMouse = nil
+
+        local world = Conn.GetWorld()
+        local pc = Conn.GetPlayerController()
+        local wbl = Conn.StaticFind("/Script/UMG.Default__WidgetBlueprintLibrary")
+        local gps = Conn.StaticFind("/Script/Engine.Default__GameplayStatics")
+        local uinav = Conn.FindFirst("UINavPCComponent")
+        if not Conn.IsValid(pc) then return end
+
+        if was3DMode then
+            pcall(function() pc:SetIgnoreLookInput(false) end)
+            pcall(function() pc:SetIgnoreMoveInput(false) end)
+            if Conn.IsValid(uinav) then
+                if prevAh ~= nil then pcall(function() uinav.AutoHideMouse = prevAh end) end
+                pcall(function() uinav:SetShowMouseCursor(false) end)
+            end
+            pcall(function()
+                pc.bShowMouseCursor = false
+                if prevShape ~= nil then pc.CurrentMouseCursor = prevShape end
+            end)
+            if Conn.IsValid(gps) and Conn.IsValid(world) and prevCap ~= nil then
+                pcall(function() gps:SetViewportMouseCaptureMode(world, prevCap) end)
+            end
+            if Conn.IsValid(wbl) then
+                pcall(function() wbl:SetInputMode_GameOnly(pc, true) end)
+                pcall(function() wbl:SetFocusToGameViewport() end)
+            end
+        end
+    end
+
     function panel:SetVisible(flag)
+        self.rawLmbPending, self.lastLmb, self.probeInput = false, false, flag
         if flag then
             if not self:EnsureBuilt() then return false end
             self.visible = true
             pcall(function() self.widget:SetVisibility(0) end)
-            local pc = Conn.GetPlayerController()
-            if Conn.IsValid(pc) then
-                pcall(function() pc.bShowMouseCursor = true end)
-            end
+            enter_ui_input_mode()
         else
             self.visible = false
             if Conn.IsValid(self.widget) then
@@ -630,6 +993,7 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
                 pcall(function() self.widget:RemoveFromParent() end)
             end
             reset_refs()
+            restore_game_input_mode()
         end
         return true
     end

@@ -118,6 +118,15 @@ function Bacchus.BustBartender()
     return Conn.Call(st, "Bust")
 end
 
+--- 一键灌醉玩家自己（拉满酒精并触发 Bust）
+function Bacchus.BustPlayer()
+    local st = Bacchus.GetPlayerStatus()
+    if not Conn.IsValid(st) then return false, "Player DrinkerStatus not found" end
+    local maxVal = Values.Get(st, "AlcoholMax") or 100
+    Conn.Call(st, "SetCurrentAlcohol", maxVal + 10, true)
+    return Conn.Call(st, "Bust")
+end
+
 --- 获取桌面所有有效酒杯 ABCS_Glass（按桌面从左到右显示顺序排列）
 function Bacchus.GetGlasses()
     local list = {}
@@ -387,6 +396,147 @@ function Bacchus.SetUnlimitedHandLimit(enabled)
         saved_base_hand_limit = nil
         return Values.Set(prog, "BaseHandLimit", restore)
     end
+end
+
+--- 获取灵魂与钥匙子系统 UBCS_SoulSubsystem
+function Bacchus.GetSoulSubsystem()
+    return Conn.FindFirst("BCS_SoulSubsystem")
+end
+
+--- 获取探索模式子系统 UBCS_SearchModeSubsystem
+function Bacchus.GetSearchSubsystem()
+    return Conn.FindFirst("BCS_SearchModeSubsystem")
+end
+
+--- 获取 ChobiScript 剧情脚本子系统 UCBS_ScriptSubsystem
+function Bacchus.GetScriptSubsystem()
+    return Conn.FindFirst("CBS_ScriptSubsystem")
+end
+
+--- 一键获取全部关键道具/钥匙（银钥匙、金钥匙、女神碎片等）并解锁探索门
+function Bacchus.GrantAllKeyItemsAndUnlockDoor()
+    local soul = Bacchus.GetSoulSubsystem()
+    local granted = 0
+    if Conn.IsValid(soul) then
+        -- 优先从已加载的 UBCS_KeyItemDataAsset 资产提取精确 KeyItemID
+        local seen = {}
+        local assets = Conn.FindAll("BCS_KeyItemDataAsset")
+        for _, item in ipairs(assets) do
+            if Conn.IsValid(item) and not string.find(item:GetFullName(), "Default__", 1, true) then
+                local okId, kid = pcall(function() return item.KeyItemID end)
+                if okId and kid then
+                    local okStr, kStr = pcall(function() return kid:ToString() end)
+                    if okStr and kStr and kStr ~= "" and kStr ~= "None" and not seen[kStr] then
+                        seen[kStr] = true
+                        local okG = Conn.Call(soul, "GrantKeyItem", kid)
+                        if okG then granted = granted + 1 end
+                    end
+                end
+            end
+        end
+
+        -- 兜底：若部分 KeyItemDataAsset 尚未加载，尝试调用 GetAllKeyItems()
+        if granted == 0 then
+            local okAll, list = pcall(function() return soul:GetAllKeyItems() end)
+            if okAll and list then
+                local okN, n = pcall(function() return list:GetArrayNum() end)
+                if okN and type(n) == "number" then
+                    for i = 1, n do
+                        local okEl, item = pcall(function() return list[i] end)
+                        item = okEl and Conn.Unwrap(item) or nil
+                        if Conn.IsValid(item) then
+                            local okId, kid = pcall(function() return item.KeyItemID end)
+                            if okId and kid then
+                                if Conn.Call(soul, "GrantKeyItem", kid) then
+                                    granted = granted + 1
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 刷新探索模式显示并将后屋门 (BackRoomDoor = 2) 设为可交互
+    local search = Bacchus.GetSearchSubsystem()
+    local doorUnlocked = false
+    if Conn.IsValid(search) then
+        pcall(function() search:HandleKeyItemsChanged() end)
+        pcall(function() search:RefreshKeyItemDisplays() end)
+        local okDoor, door = pcall(function() return search:FindInteractObject(2) end) -- BackRoomDoor = 2
+        door = okDoor and Conn.Unwrap(door) or nil
+        if Conn.IsValid(door) then
+            pcall(function() door:SetCanInteract(true) end)
+            doorUnlocked = true
+        end
+    end
+
+    Log.Info("Bacchus", string.format("GrantAllKeyItemsAndUnlockDoor -> granted=%d, doorUnlocked=%s", granted, tostring(doorUnlocked)))
+    return granted, doorUnlocked
+end
+
+--- 加载并运行指定 ChobiScript 剧情脚本资产（如 EVENT_090）
+function Bacchus.RunChobiScript(assetPath, fallbackKeyword)
+    local world = Conn.GetWorld()
+    local scriptSub = Bacchus.GetScriptSubsystem()
+    if not Conn.IsValid(world) or not Conn.IsValid(scriptSub) then
+        return false, "World or CBS_ScriptSubsystem not ready"
+    end
+
+    local asset = CreateInvalidObject()
+    if assetPath and assetPath ~= "" then
+        -- 1. 先尝试已加载对象
+        asset = Conn.StaticFind(assetPath)
+        -- 2. 未加载则通过 UE4SS LoadAsset 同步加载
+        if not Conn.IsValid(asset) and LoadAsset then
+            local okLoad, loaded = pcall(LoadAsset, assetPath)
+            if okLoad and Conn.IsValid(loaded) then
+                asset = loaded
+            end
+        end
+    end
+
+    -- 3. 按关键词兜底查找已加载的 CBS_ScriptAsset
+    if not Conn.IsValid(asset) and fallbackKeyword then
+        local kw = string.lower(fallbackKeyword)
+        local allScripts = Conn.FindAll("CBS_ScriptAsset")
+        for _, s in ipairs(allScripts) do
+            if Conn.IsValid(s) and string.find(string.lower(s:GetFullName()), kw, 1, true) then
+                asset = s
+                break
+            end
+        end
+    end
+
+    if not Conn.IsValid(asset) then
+        return false, "Script asset not found: " .. tostring(assetPath or fallbackKeyword)
+    end
+
+    local ok, err = pcall(function()
+        scriptSub:RunScript(world, asset, nil, nil, { Tags = {}, Ints = {}, Bools = {} })
+    end)
+    if not ok then
+        Log.Error("Bacchus", "RunScript failed: " .. tostring(err))
+        return false, err
+    end
+    Log.Info("Bacchus", "Triggered ChobiScript: " .. asset:GetFullName())
+    return true, asset:GetFName():ToString()
+end
+
+--- 直接触发 Event\EVENT_090 剧情（先尝试 CS_EVENT_090_00，再尝试 CS_EVENT_090_01）
+function Bacchus.TriggerEvent090()
+    local candidates = {
+        "/Game/Bacchus/EventScript/Event/EVENT_090/CS_EVENT_090_00.CS_EVENT_090_00",
+        "/Game/Bacchus/EventScript/Event/EVENT_090/CS_EVENT_090_01.CS_EVENT_090_01",
+    }
+    for _, path in ipairs(candidates) do
+        local ok, info = Bacchus.RunChobiScript(path, "CS_EVENT_090")
+        if ok then
+            return true, info
+        end
+    end
+    return false, "未能加载 CS_EVENT_090_00 / 01"
 end
 
 --- Hook 喝酒事件
