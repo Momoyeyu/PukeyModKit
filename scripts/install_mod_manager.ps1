@@ -40,5 +40,5 @@ foreach ($relative in @("Scripts\main.lua", "Scripts\client.lua", "mod.json", "e
     if (-not (Test-Path $path)) { throw "Installation verification failed: $path" }
 }
 Write-Host "`nMod Manager installed: $target" -ForegroundColor Green
-Write-Host "Open it from the title-screen button or F12. Backup: $backup"
+Write-Host "Open it from the adaptive title/in-game launcher or F7. Backup: $backup"
 Write-Host "Shared framework files, other mods, and game files were not changed."
